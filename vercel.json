@@ -1,4 +1,5 @@
 {
+  "buildCommand": "node scripts/vercel-build.mjs",
   "functions": {
     "app/api/check/route.js": {
       "maxDuration": 60

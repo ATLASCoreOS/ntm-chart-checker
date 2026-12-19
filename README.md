@@ -39,5 +39,13 @@ npm test
 
 ## Deploying
 
-Run `npx prisma migrate deploy` against the production database **before** deploying
-code that adds a migration. The build does not do this for you.
+Vercel deploys `master`. A production build runs the database migrations first
+(`scripts/vercel-build.mjs`); if they fail, the previous version stays online.
+
+The Vercel project needs:
+
+- A Postgres database. Vercel's Neon integration sets `DATABASE_URL` and
+  `DATABASE_URL_UNPOOLED` by itself. For any other host, set `DATABASE_URL` and
+  `DIRECT_DATABASE_URL` (a direct, unpooled connection).
+- `NEXTAUTH_SECRET`: a long random string. Changing it signs everyone out.
+- `ADMIN_EMAILS` (optional): who may open `/api/debug-check`.
