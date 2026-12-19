@@ -6,6 +6,7 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
+    "test": "node --import ./test/register.mjs --test test/*.test.mjs",
     "postinstall": "prisma generate"
   },
   "dependencies": {

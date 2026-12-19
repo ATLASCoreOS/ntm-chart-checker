@@ -15,7 +15,7 @@ export async function GET() {
 
   try {
     const now = Date.now();
-    const cacheHeader = { "Cache-Control": "public, max-age=3600" };
+    const cacheHeader = { "Cache-Control": "private, max-age=3600" };
     if (cachedWeeks && now - cachedAt < CACHE_TTL) {
       return NextResponse.json({ weeks: cachedWeeks }, { headers: cacheHeader });
     }

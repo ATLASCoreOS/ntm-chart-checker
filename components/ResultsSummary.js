@@ -1,6 +1,7 @@
 "use client";
 
 import DownloadPDFButton from "./DownloadPDFButton";
+import { isComplete } from "@/lib/excerpt";
 
 export default function ResultsSummary({ result }) {
   const {
@@ -43,6 +44,17 @@ export default function ResultsSummary({ result }) {
         <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z" />
       ),
     };
+  } else if (!isComplete(result)) {
+    verdict = {
+      tone: "warning",
+      label: "Check incomplete",
+      headline: "The bulletin was not read in full — do not treat these charts as clear",
+      hero: "bg-amber-50 dark:bg-amber-950/30",
+      text: "text-amber-800 dark:text-amber-200",
+      icon: (
+        <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z" />
+      ),
+    };
   } else if (totalTP > 0 || totalTPInForce > 0) {
     verdict = {
       tone: "warning",
@@ -58,7 +70,7 @@ export default function ResultsSummary({ result }) {
     verdict = {
       tone: "clear",
       label: "All clear",
-      headline: `All ${charts.length} chart${charts.length !== 1 ? "s" : ""} up to date`,
+      headline: `No corrections this week for your ${charts.length} chart${charts.length !== 1 ? "s" : ""}`,
       hero: "bg-emerald-50 dark:bg-emerald-950/30",
       text: "text-emerald-800 dark:text-emerald-200",
       icon: (
@@ -99,9 +111,9 @@ export default function ResultsSummary({ result }) {
       {/* Stat strip + legend */}
       <div className="px-5 py-4">
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-          <StatBox value={totalCorrections} label="Corrections" status={totalCorrections === 0 ? "clear" : "alert"} />
-          <StatBox value={totalTP} label="New T&P" status={totalTP === 0 ? "clear" : "warning"} />
-          <StatBox value={totalTPInForce || 0} label="T&P In Force" status={(totalTPInForce || 0) === 0 ? "clear" : "info"} />
+          <StatBox value={totalCorrections} label="Corrections" status={totalCorrections > 0 ? "alert" : isComplete(result) ? "clear" : "neutral"} />
+          <StatBox value={totalTP} label="New T&P" status={totalTP > 0 ? "warning" : isComplete(result) ? "clear" : "neutral"} />
+          <StatBox value={totalTPInForce || 0} label="T&P In Force" status={totalTPInForce > 0 ? "info" : tpInForceWeek ? "clear" : "neutral"} />
           <StatBox value={charts.length} label="Charts" status="neutral" />
         </div>
 
@@ -113,7 +125,7 @@ export default function ResultsSummary({ result }) {
 
         {result.failures && result.failures.length > 0 && (
           <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-100 dark:border-amber-900 rounded-lg p-3 mt-4">
-            <p className="text-xs font-medium text-amber-800 dark:text-amber-200 mb-1">Some data could not be checked:</p>
+            <p className="text-xs font-medium text-amber-800 dark:text-amber-200 mb-1">Check these by hand:</p>
             <ul className="space-y-0.5">
               {result.failures.map((f, i) => (
                 <li key={i} className="text-2xs text-amber-700 dark:text-amber-300 flex items-start gap-1.5">
@@ -127,7 +139,7 @@ export default function ResultsSummary({ result }) {
 
         {tpInForceWeek && (tpInForceWeek.year !== weekInfo.year || tpInForceWeek.week !== weekInfo.week) && (
           <p className="text-2xs text-slate-500 dark:text-slate-400 mt-3">
-            T&P In Force list from <span className="font-medium">Wk {String(tpInForceWeek.week).padStart(2, "0")}/{tpInForceWeek.year}</span> — the UKHO publishes it monthly.
+            T&P In Force list from <span className="font-medium">Wk {String(tpInForceWeek.week).padStart(2, "0")}/{tpInForceWeek.year}</span> — the UKHO publishes it monthly, so T&Ps issued since then appear only under their own week.
           </p>
         )}
 
@@ -142,6 +154,7 @@ export default function ResultsSummary({ result }) {
         ) : null}
 
         <p className="text-2xs text-slate-300 dark:text-slate-600 mt-3 tabular-nums">
+          {result.noticesRead?.expected && `${result.noticesRead.found} of ${result.noticesRead.expected} notices read · `}
           {date} · {(durationMs / 1000).toFixed(1)}s{fromCache ? " · cached" : ""}
         </p>
       </div>

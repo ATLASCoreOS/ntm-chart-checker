@@ -4,41 +4,54 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import NavBar from "@/components/NavBar";
 import Footer from "@/components/Footer";
 import Link from "next/link";
+import { buildChain, editionDateOf } from "@/lib/correctionChain";
+import { compareChartIds } from "@/lib/chartId";
 
 const keyOf = (i) => `${i.weekYear}-${i.weekNumber}-${i.chart}-${i.nmNumber}`;
 const CAP_OPTIONS = [12, 26, 52, 104];
 
-// Group collected corrections by chart and apply each chart's edition boundary:
-// walking newest->oldest, keep corrections down to (and including) the one whose
-// "previous update" is a New Edition; everything older belongs to a prior edition.
+// Group collected corrections by chart. A Small Craft folio entry ("5614") is
+// listed sheet by sheet, since each sheet has its own correction history.
 function computeGroups(items, charts) {
-  const byChart = {};
-  for (const c of charts) byChart[c] = [];
-  for (const it of items) if (byChart[it.chart]) byChart[it.chart].push(it);
-
-  const groups = {};
-  for (const c of charts) {
-    const list = byChart[c]
-      .slice()
-      .sort((a, b) => b.weekYear - a.weekYear || b.weekNumber - a.weekNumber);
-    const kept = [];
-    let editionDate = null;
-    let boundaryReached = false;
-    for (const it of list) {
-      kept.push(it);
-      if (it.editionDate) {
-        editionDate = it.editionDate;
-        boundaryReached = true;
-        break;
-      }
+  const byChart = new Map();
+  for (const entry of charts) {
+    const own = items.filter((it) => it.entry === entry);
+    const sheets = [...new Set(own.map((it) => it.chart))];
+    for (const chart of sheets.length ? sheets : [entry]) {
+      byChart.set(chart, own.filter((it) => it.chart === chart));
     }
-    groups[c] = { kept, editionDate, boundaryReached, hadAny: list.length > 0 };
   }
-  return groups;
+  return [...byChart.entries()]
+    .sort(([a], [b]) => compareChartIds(a, b))
+    .map(([chart, list]) => ({ chart, hadAny: list.length > 0, ...buildChain(list) }));
 }
+
+// Can we stop scanning? Only once every chart is traced back to its edition. A
+// whole-folio entry never qualifies, as more sheets may turn up further back.
+function allTraced(groups, charts) {
+  const traced = new Set(groups.filter((g) => g.boundaryReached).map((g) => g.chart));
+  return charts.every((c) => traced.has(c));
+}
+
+async function fetchWeek(w) {
+  const url = `/api/corrections-log/week?year=${w.year}&week=${w.week}`;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(url);
+      if (res.ok) return await res.json();
+    } catch {
+      // try once more
+    }
+  }
+  return { failed: w };
+}
+
+const weekLabel = (w) => `Wk ${String(w.week).padStart(2, "0")}/${String(w.year).slice(-2)}`;
 
 export default function CorrectionsLogPage() {
   const [charts, setCharts] = useState([]);
+  const [folioId, setFolioId] = useState(null);
+  const [failedWeeks, setFailedWeeks] = useState([]);
   const [vesselName, setVesselName] = useState(null);
   const [names, setNames] = useState({});
   const [items, setItems] = useState([]);
@@ -55,12 +68,18 @@ export default function CorrectionsLogPage() {
   useEffect(() => {
     (async () => {
       try {
-        const [folioRes, appliedRes, weeksRes] = await Promise.all([
-          fetch("/api/folio").then((r) => r.json()),
-          fetch("/api/applied").then((r) => r.json()),
-          fetch("/api/weeks").then((r) => r.json()),
-        ]);
+        const getJson = async (url) => {
+          const r = await fetch(url);
+          if (!r.ok) throw new Error();
+          return r.json();
+        };
+        const [folioRes, weeksRes] = await Promise.all([getJson("/api/folio"), getJson("/api/weeks")]);
         const active = (folioRes.folios || []).find((f) => f.id === folioRes.activeFolioId);
+        // Applied marks are kept per vessel
+        const appliedRes = active
+          ? await getJson(`/api/applied?folioId=${encodeURIComponent(active.id)}`)
+          : { applied: [] };
+        setFolioId(active?.id || null);
         setCharts(active?.charts || []);
         setVesselName(active?.vesselName || null);
         setAppliedSet(new Set(appliedRes.applied || []));
@@ -87,6 +106,7 @@ export default function CorrectionsLogPage() {
     setScanning(true);
     setError(null);
     setItems([]);
+    setFailedWeeks([]);
     const target = weeks.slice(0, cap);
     setProgress({ done: 0, total: target.length });
 
@@ -95,15 +115,13 @@ export default function CorrectionsLogPage() {
     for (let i = 0; i < target.length; i += BATCH) {
       if (runId.current !== myRun) return;
       const chunk = target.slice(i, i + BATCH);
-      const res = await Promise.all(
-        chunk.map((w) =>
-          fetch(`/api/corrections-log/week?year=${w.year}&week=${w.week}`)
-            .then((r) => (r.ok ? r.json() : { items: [] }))
-            .catch(() => ({ items: [] }))
-        )
-      );
+      const res = await Promise.all(chunk.map(fetchWeek));
       if (runId.current !== myRun) return;
       for (const wk of res) {
+        if (wk.failed) {
+          setFailedWeeks((prev) => [...prev, wk.failed]);
+          continue;
+        }
         for (const it of wk.items || []) {
           collected.push({ ...it, weekYear: wk.weekYear, weekNumber: wk.weekNumber });
         }
@@ -111,11 +129,7 @@ export default function CorrectionsLogPage() {
       setProgress({ done: Math.min(i + BATCH, target.length), total: target.length });
       setItems([...collected]);
 
-      // Stop early once every chart has reached its edition boundary
-      const groups = computeGroups(collected, charts);
-      if (charts.every((c) => groups[c].boundaryReached)) {
-        break;
-      }
+      if (allTraced(computeGroups(collected, charts), charts)) break;
     }
     setScanning(false);
   }, [charts, weeks, cap]);
@@ -133,10 +147,11 @@ export default function CorrectionsLogPage() {
       return n;
     });
     try {
-      await fetch("/api/applied", {
+      const res = await fetch("/api/applied", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          folioId,
           chart: item.chart,
           nmNumber: item.nmNumber,
           weekYear: item.weekYear,
@@ -144,7 +159,9 @@ export default function CorrectionsLogPage() {
           applied,
         }),
       });
+      if (!res.ok) throw new Error();
     } catch {
+      setError(`Could not save NM ${item.nmNumber} on chart ${item.chart}. Please try again.`);
       setAppliedSet((prev) => {
         const n = new Set(prev);
         applied ? n.delete(k) : n.add(k);
@@ -154,8 +171,7 @@ export default function CorrectionsLogPage() {
   }
 
   const groups = computeGroups(items, charts);
-  const sortedCharts = charts.slice().sort((a, b) => a - b);
-  const outstandingTotal = Object.values(groups).reduce(
+  const outstandingTotal = groups.reduce(
     (sum, g) => sum + g.kept.filter((i) => !appliedSet.has(keyOf(i))).length,
     0
   );
@@ -234,6 +250,13 @@ export default function CorrectionsLogPage() {
             </div>
           )}
 
+          {failedWeeks.length > 0 && (
+            <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-100 dark:border-amber-900 text-amber-800 dark:text-amber-200 rounded-xl px-4 py-3 text-sm" role="alert">
+              Could not read {failedWeeks.map(weekLabel).join(", ")}. Corrections from{" "}
+              {failedWeeks.length === 1 ? "that week" : "those weeks"} are missing below — press Rescan to try again.
+            </div>
+          )}
+
           {ready && charts.length === 0 && (
             <div className="card p-8 text-center">
               <p className="text-slate-500 dark:text-slate-400 text-sm">No charts in your active folio.</p>
@@ -243,8 +266,8 @@ export default function CorrectionsLogPage() {
             </div>
           )}
 
-          {sortedCharts.map((chart) => {
-            const g = groups[chart];
+          {groups.map((g) => {
+            const { chart } = g;
             const visible = outstandingOnly
               ? g.kept.filter((i) => !appliedSet.has(keyOf(i)))
               : g.kept;
@@ -270,7 +293,9 @@ export default function CorrectionsLogPage() {
                       </span>
                     ) : g.hadAny ? (
                       <span className="text-amber-600 dark:text-amber-400">
-                        Edition not reached in last {scannedWeeks} weeks — list may be incomplete, increase lookback
+                        {scanning
+                          ? "Tracing back to this chart's edition…"
+                          : `Edition not reached in ${scannedWeeks} weeks${g.continuesFrom ? ` — earlier corrections continue from NM ${g.continuesFrom}` : ""}. Increase lookback`}
                       </span>
                     ) : (
                       <span className="text-slate-400 dark:text-slate-500">
@@ -278,6 +303,11 @@ export default function CorrectionsLogPage() {
                       </span>
                     )}
                   </p>
+                  {!scanning && g.gaps.length > 0 && (
+                    <p className="text-2xs mt-1 font-medium text-red-600 dark:text-red-400" role="alert">
+                      Missing from this list: NM {g.gaps.join(", ")}. A later correction refers back to {g.gaps.length === 1 ? "it" : "them"}.
+                    </p>
+                  )}
                 </div>
                 {visible.length > 0 && (
                   <ul className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -296,10 +326,13 @@ export default function CorrectionsLogPage() {
                             <div className="min-w-0 flex-1">
                               <p className={`text-sm font-mono ${done ? "text-slate-400 dark:text-slate-600 line-through" : "text-slate-800 dark:text-slate-200"}`}>
                                 NM {item.nmNumber}
-                                {item.editionDate && (
+                                {editionDateOf(item.previousUpdate) && (
                                   <span className="ml-2 text-2xs font-sans text-emerald-600 dark:text-emerald-400">edition</span>
                                 )}
                               </p>
+                              {item.unconfirmed && (
+                                <p className="text-2xs text-amber-700 dark:text-amber-300">Check this notice in the bulletin</p>
+                              )}
                               {item.subject && (
                                 <p className={`text-2xs truncate ${done ? "text-slate-300 dark:text-slate-600" : "text-slate-500 dark:text-slate-400"}`}>
                                   {item.subject}

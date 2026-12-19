@@ -27,11 +27,12 @@ model ChartFolio {
   id         String   @id @default(uuid())
   userId     String   @map("user_id")
   vesselName String   @default("My Vessel") @map("vessel_name")
-  charts     Int[]    @default([])
+  charts     String[] @default([])
   createdAt  DateTime @default(now()) @map("created_at")
   updatedAt  DateTime @updatedAt @map("updated_at")
   user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   checks     Check[]
+  applied    AppliedCorrection[]
 
   @@index([userId], map: "idx_folios_user")
   @@map("chart_folios")
@@ -44,7 +45,7 @@ model Check {
   vesselName String?     @map("vessel_name")
   weekYear   Int         @map("week_year")
   weekNumber Int         @map("week_number")
-  charts     Int[]
+  charts     String[]
   results    Json
   checkedAt  DateTime    @default(now()) @map("checked_at")
   user       User        @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -55,6 +56,8 @@ model Check {
   @@map("checks")
 }
 
+// No longer read or written: the in-force list now comes from WeekCache. Kept so
+// that no data is dropped; safe to remove in a later migration.
 model TpCache {
   id          String   @id @default("singleton")
   weekYear    Int      @map("week_year")
@@ -78,6 +81,7 @@ model WeekCache {
   links         Json
   weekInfo      Json     @map("week_info")
   hasInForce    Boolean  @default(false) @map("has_in_force")
+  textVersion   Int      @default(1) @map("text_version") // see TEXT_VERSION in lib/pdfText.js
   createdAt     DateTime @default(now()) @map("created_at")
   updatedAt     DateTime @updatedAt @map("updated_at")
 
@@ -85,20 +89,25 @@ model WeekCache {
   @@map("week_cache")
 }
 
-// A correction the user has marked as applied to their physical chart.
-// One row per (user, week, chart, NM); presence = applied, absence = outstanding.
+// A correction marked as applied to the paper chart in one vessel's folio.
+// One row per (folio, week, chart, NM); presence = applied, absence = outstanding.
+// folioId is null only for marks made before they were kept per vessel, where it
+// was not certain which vessel was meant.
 model AppliedCorrection {
   id         String   @id @default(uuid())
   userId     String   @map("user_id")
-  chart      Int
+  folioId    String?  @map("folio_id")
+  chart      String
   nmNumber   String   @map("nm_number")
   weekYear   Int      @map("week_year")
   weekNumber Int      @map("week_number")
   appliedAt  DateTime @default(now()) @map("applied_at")
-  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user       User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  folio      ChartFolio? @relation(fields: [folioId], references: [id], onDelete: Cascade)
 
-  @@unique([userId, weekYear, weekNumber, chart, nmNumber], name: "appliedKey", map: "uniq_applied")
+  @@unique([folioId, weekYear, weekNumber, chart, nmNumber], name: "appliedKey", map: "uniq_applied")
   @@index([userId], map: "idx_applied_user")
+  @@index([folioId], map: "idx_applied_folio")
   @@map("applied_corrections")
 }
 

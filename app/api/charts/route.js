@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { auth } from "@/lib/auth";
 import { searchCharts, getChartName } from "@/lib/chartNames";
+import { normalizeChartIds } from "@/lib/chartId";
 
 export const dynamic = "force-dynamic";
 
@@ -18,9 +19,8 @@ export async function GET(request) {
 
   if (nums) {
     const names = {};
-    for (const part of nums.split(",")) {
-      const n = parseInt(part, 10);
-      if (n > 0) names[n] = getChartName(n);
+    for (const id of normalizeChartIds(nums.split(","))) {
+      names[id] = getChartName(id);
     }
     return NextResponse.json({ names }, { headers });
   }

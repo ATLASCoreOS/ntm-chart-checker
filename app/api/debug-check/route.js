@@ -1,24 +1,19 @@
-import { NextResponse } from "next/server";
 import { auth } from "@/lib/auth";
-import prisma from "@/lib/db";
 import { validateCharts, DEFAULT_CHARTS } from "@/lib/charts";
-import { fetchWeeklyPage, parsePageLinks, identifyPDFs } from "@/lib/scraper";
-import {
-  downloadAndParsePDF,
-  findCorrections,
-  findTPNotices,
-  findTPInForce,
-  extractSectionIA,
-} from "@/lib/parser";
+import { getWeekData } from "@/lib/weekData";
+import { getActiveFolio } from "@/lib/folio";
+import { matchFolio, parseInForce, findTPInForce } from "@/lib/parser";
+import { identifyPDFs } from "@/lib/scraper";
 
 export const maxDuration = 60;
 export const dynamic = "force-dynamic";
 
 /**
- * Debug endpoint — visit in browser to see raw parser output as plain text.
- * GET /api/debug-check
+ * Debug endpoint — visit in browser to see what the parser made of a week.
+ * GET /api/debug-check            current week
+ * GET /api/debug-check?year=&week=
  */
-export async function GET() {
+export async function GET(request) {
   try {
     const session = await auth();
     if (!session?.user?.id) {
@@ -34,113 +29,60 @@ export async function GET() {
       return new Response("Not found", { status: 404 });
     }
 
-    // Resolve the active folio (userId is not unique — a user may have many)
-    const currentUser = await prisma.user.findUnique({
-      where: { id: session.user.id },
-      select: { activeFolioId: true },
-    });
-    let folio = null;
-    if (currentUser?.activeFolioId) {
-      folio = await prisma.chartFolio.findFirst({
-        where: { id: currentUser.activeFolioId, userId: session.user.id },
-      });
-    }
-    if (!folio) {
-      folio = await prisma.chartFolio.findFirst({
-        where: { userId: session.user.id },
-        orderBy: { createdAt: "asc" },
-      });
-    }
+    const { searchParams } = new URL(request.url);
+    const year = parseInt(searchParams.get("year"), 10);
+    const week = parseInt(searchParams.get("week"), 10);
+
+    const folio = await getActiveFolio(session.user.id);
     const charts = validateCharts(folio?.charts || DEFAULT_CHARTS);
+    const data = await getWeekData(year && week ? { year, week } : {});
+    const { parsed, links, weekInfo, failures, fromCache } = data;
+    const { weeklyNtm, sectionII, allChartBlocks } = identifyPDFs(links, charts);
 
-    const html = await fetchWeeklyPage();
-    const { links, weekInfo } = parsePageLinks(html);
-    const { weeklyNtm, sectionII } = identifyPDFs(links, charts);
-
-    const lines = [];
-    lines.push(`Week: ${weekInfo.week}/${weekInfo.year}`);
-    lines.push(`Charts: ${charts.join(", ")}`);
-    lines.push(`Weekly NtM: ${weeklyNtm?.filename || "NOT FOUND"}`);
-    lines.push(`Section II: ${sectionII?.filename || "NOT FOUND"}`);
-    lines.push(`PDF count: ${links.length}`);
-    lines.push("");
-
-    let corrections = {};
-    let tpNotices = {};
-    let tpInForce = {};
-    for (const chart of charts) {
-      corrections[chart] = [];
-      tpNotices[chart] = [];
-      tpInForce[chart] = [];
+    const lines = [
+      `Week: ${weekInfo.week}/${weekInfo.year}${fromCache ? " (cached)" : ""}`,
+      `Charts: ${charts.join(", ")}`,
+      `Weekly NtM: ${weeklyNtm?.filename || "NOT FOUND"}`,
+      `Section II: ${sectionII?.filename || "NOT FOUND"}`,
+      `Files: ${links.length}, of which chart blocks: ${allChartBlocks.length}`,
+      "",
+      "=== AUDIT ===",
+    ];
+    if (parsed) {
+      const { audit } = parsed;
+      lines.push(
+        `Notices on cover: ${audit.range ? `${audit.range.first}-${audit.range.last}` : "NOT READ"}`,
+        `Notices read: ${audit.found} of ${audit.expected ?? "?"}`,
+        `Missing: ${audit.missing.join(", ") || "none"}`,
+        `Charts in index: ${audit.indexedCharts}`,
+        `In the index but not matched in a notice: ${
+          audit.unconfirmed.map((u) => `${u.chart}:${u.nm}`).join(", ") || "none"
+        }`
+      );
     }
+    lines.push(`Warnings: ${failures.join(" | ") || "none"}`);
+    lines.push(`T&P in-force entries in this bulletin: ${parseInForce(data.sectionIAText).length}`);
 
-    // Parse Section II PDF (snii) for corrections + new T&P notices
-    if (sectionII) {
-      const sniiText = await downloadAndParsePDF(sectionII.url);
-      lines.push(`Section II PDF text length: ${sniiText.length} chars`);
-      corrections = findCorrections(sniiText, charts);
-      tpNotices = findTPNotices(sniiText, charts);
-    } else {
-      lines.push("WARNING: No Section II PDF found");
-    }
-
-    // Parse weekly NtM PDF (wknm) for T&P in force
-    if (weeklyNtm) {
-      const wknmText = await downloadAndParsePDF(weeklyNtm.url);
-      lines.push(`Weekly NtM PDF text length: ${wknmText.length} chars`);
-      try {
-        tpInForce = findTPInForce(extractSectionIA(wknmText), charts);
-        lines.push("findTPInForce: OK");
-      } catch (e) {
-        lines.push(`findTPInForce: ERROR - ${e.message}`);
-      }
-    } else {
-      lines.push("WARNING: No weekly NtM PDF found");
-    }
-
-    lines.push("");
-    lines.push("=== CORRECTIONS ===");
-    let totalCorr = 0;
-    for (const chart of charts) {
-      const corrs = corrections[chart] || [];
-      totalCorr += corrs.length;
-      if (corrs.length > 0) {
-        lines.push(`Chart ${chart}: ${corrs.length} correction(s)`);
-        for (const c of corrs) {
-          lines.push(`  NM ${c.nmNumber}`);
+    const section = (title, byChart) => {
+      lines.push("", `=== ${title} ===`);
+      let total = 0;
+      for (const chart of charts) {
+        for (const item of byChart[chart] || []) {
+          total++;
+          lines.push(`  ${chart}  ${item.nmNumber}  ${item.subject}${item.unconfirmed ? "  [UNCONFIRMED]" : ""}`);
         }
       }
+      lines.push(`Total: ${total}`);
+    };
+    if (parsed) {
+      const { corrections, tpNotices } = matchFolio(parsed, charts);
+      section("CORRECTIONS", corrections);
+      section("NEW T&P NOTICES", tpNotices);
     }
-    lines.push(`Total: ${totalCorr}`);
-
-    lines.push("");
-    lines.push("=== NEW T&P NOTICES ===");
-    let totalTP = 0;
-    for (const chart of charts) {
-      const tps = tpNotices[chart] || [];
-      totalTP += tps.length;
-      if (tps.length > 0) {
-        lines.push(`Chart ${chart}: ${tps.length} notice(s)`);
-        for (const t of tps) lines.push(`  ${t.nmNumber} | ${t.subject}`);
-      }
-    }
-    lines.push(`Total: ${totalTP}`);
-
-    lines.push("");
-    lines.push("=== T&P IN FORCE ===");
-    let totalTPIF = 0;
-    for (const chart of charts) {
-      const tps = tpInForce[chart] || [];
-      totalTPIF += tps.length;
-      if (tps.length > 0) {
-        lines.push(`Chart ${chart}: ${tps.length} T&P in force`);
-        for (const t of tps) lines.push(`  ${t.nmNumber} | ${t.subject}`);
-      }
-    }
-    lines.push(`Total: ${totalTPIF}`);
+    section("T&P IN FORCE", findTPInForce(data.sectionIAText, charts));
 
     return new Response(lines.join("\n"), {
-      headers: { "Content-Type": "text/plain", "Cache-Control": "no-store" },
+      headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
     });
   } catch (error) {
     console.error("debug-check error:", error);
