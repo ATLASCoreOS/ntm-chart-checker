@@ -4,7 +4,7 @@ import { useState } from "react";
 import CorrectionItem from "./CorrectionItem";
 import TPItem from "./TPItem";
 
-export default function ChartResult({ chart, chartName, corrections, tpNotices, tpInForce = [], sectionIIUrl }) {
+export default function ChartResult({ chart, chartName, corrections, tpNotices, tpInForce = [], sectionIIUrl, complete = true }) {
   const hasFindings = corrections.length > 0 || tpNotices.length > 0 || tpInForce.length > 0;
   const [open, setOpen] = useState(hasFindings);
   const panelId = `chart-${chart}-panel`;
@@ -13,6 +13,12 @@ export default function ChartResult({ chart, chartName, corrections, tpNotices, 
   let badgeText = "Clear";
   let badgeClass = "text-emerald-700 bg-emerald-50 dark:text-emerald-300 dark:bg-emerald-950/40";
 
+  if (!complete) {
+    // Nothing found is only good news if the whole bulletin was read
+    statusDot = "bg-slate-300 dark:bg-slate-600";
+    badgeText = "Not confirmed";
+    badgeClass = "text-slate-600 bg-slate-100 dark:text-slate-300 dark:bg-slate-800";
+  }
   if (corrections.length > 0) {
     statusDot = "bg-red-400";
     badgeText = `${corrections.length} correction${corrections.length > 1 ? "s" : ""}`;
@@ -62,8 +68,10 @@ export default function ChartResult({ chart, chartName, corrections, tpNotices, 
       {open && (
         <div id={panelId} className="px-5 pb-4 animate-slide-down">
           {!hasFindings && (
-            <p className="text-emerald-600 text-sm py-2">
-              No corrections or T&P notices for this chart.
+            <p className={`text-sm py-2 ${complete ? "text-emerald-600" : "text-slate-500 dark:text-slate-400"}`}>
+              {complete
+                ? "No corrections or T&P notices for this chart."
+                : "Nothing found, but the bulletin was not read in full. Check this chart by hand."}
             </p>
           )}
 
@@ -87,7 +95,7 @@ export default function ChartResult({ chart, chartName, corrections, tpNotices, 
               </h4>
               <div className="space-y-2.5">
                 {tpNotices.map((tp, i) => (
-                  <TPItem key={i} tp={tp} />
+                  <TPItem key={i} tp={tp} chartNumber={chart} sectionIIUrl={sectionIIUrl} />
                 ))}
               </div>
             </div>

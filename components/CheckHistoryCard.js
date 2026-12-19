@@ -3,6 +3,7 @@
 import ResultsSummary from "./ResultsSummary";
 import ChartResult from "./ChartResult";
 import DownloadPDFButton from "./DownloadPDFButton";
+import { isComplete } from "@/lib/excerpt";
 
 export default function CheckHistoryCard({ check, expanded, expandedResult, onExpand, loadingDetail }) {
   const date = new Date(check.checkedAt).toLocaleString("en-GB", {
@@ -72,6 +73,7 @@ export default function CheckHistoryCard({ check, expanded, expandedResult, onEx
                       tpNotices={expandedResult.tpNotices[chart] || []}
                       tpInForce={expandedResult.tpInForce?.[chart] || []}
                       sectionIIUrl={expandedResult.sectionIIUrl}
+                      complete={isComplete(expandedResult)}
                     />
                   ))}
                 </div>

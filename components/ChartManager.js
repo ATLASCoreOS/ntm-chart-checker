@@ -1,19 +1,14 @@
 "use client";
 
 import { useState, useEffect, useRef } from "react";
-
-// Pull every 1–5 digit number out of free text ("1534, 1535 1543\n2052")
-function parseNumbers(text) {
-  return (text.match(/\d{1,5}/g) || [])
-    .map((s) => parseInt(s, 10))
-    .filter((n) => n > 0 && n <= 99999);
-}
+import { parseChartList, compareChartIds } from "@/lib/chartId";
 
 export default function ChartManager({ charts, chartsLoading, onChartsChange }) {
   const [editing, setEditing] = useState(false);
   const [input, setInput] = useState("");
-  const [names, setNames] = useState({}); // number -> title (null if unknown)
+  const [names, setNames] = useState({}); // chart -> title (null if not in the catalogue)
   const [suggestions, setSuggestions] = useState([]);
+  const [notice, setNotice] = useState(null);
   const debounceRef = useRef(null);
 
   // Resolve titles for the charts currently in the folio (one batch request)
@@ -35,7 +30,7 @@ export default function ChartManager({ charts, chartsLoading, onChartsChange }) 
   // Debounced typeahead while editing
   useEffect(() => {
     const q = input.trim();
-    if (!editing || !q || /[,\s]/.test(q)) {
+    if (!editing || !q || /[,\n]/.test(q) || /^[\d\s]+\s\d/.test(q)) {
       setSuggestions([]);
       return;
     }
@@ -49,21 +44,28 @@ export default function ChartManager({ charts, chartsLoading, onChartsChange }) 
     return () => clearTimeout(debounceRef.current);
   }, [input, editing]);
 
-  function addNumbers(nums) {
-    const fresh = nums.filter((n) => !charts.includes(n));
-    if (fresh.length === 0) {
-      setInput("");
-      setSuggestions([]);
-      return;
-    }
-    onChartsChange([...charts, ...fresh].sort((a, b) => a - b));
+  function addCharts(ids) {
+    const fresh = ids.filter((id) => !charts.includes(id));
+    if (fresh.length > 0) onChartsChange([...charts, ...fresh].sort(compareChartIds));
     setInput("");
     setSuggestions([]);
+    setNotice(null);
   }
 
   function addFromInput() {
-    addNumbers(parseNumbers(input));
+    if (!input.trim()) return;
+    const ids = parseChartList(input);
+    if (ids.length === 0) {
+      // Keep what was typed: silently clearing it looks like the chart was added
+      setNotice("No chart number recognised. Pick a chart from the list, or enter its number.");
+      return;
+    }
+    addCharts(ids);
   }
+
+  // A mistyped number would otherwise sit in the folio showing "Clear" every week.
+  // National charts (DE 50, Aus 143) aren't in the catalogue, so can't be checked.
+  const unknown = charts.filter((c) => names[c] === null && /^\d/.test(c));
 
   function removeChart(num) {
     onChartsChange(charts.filter((c) => c !== num));
@@ -136,15 +138,24 @@ export default function ChartManager({ charts, chartsLoading, onChartsChange }) 
             )}
           </div>
 
+          {unknown.length > 0 && (
+            <p className="text-2xs text-amber-700 dark:text-amber-300 mt-3">
+              Not in the chart catalogue, so check the number:{" "}
+              <span className="font-mono">{unknown.join(", ")}</span>
+            </p>
+          )}
+
           {editing && (
             <div className="mt-4">
               <div className="flex gap-2">
                 <div className="relative flex-1">
                   <input
                     type="text"
-                    inputMode="numeric"
                     value={input}
-                    onChange={(e) => setInput(e.target.value)}
+                    onChange={(e) => {
+                      setInput(e.target.value);
+                      setNotice(null);
+                    }}
                     onKeyDown={handleKeyDown}
                     placeholder="Add charts — number or name; paste many"
                     className="input-field w-full"
@@ -157,7 +168,7 @@ export default function ChartManager({ charts, chartsLoading, onChartsChange }) 
                         <li key={s.number}>
                           <button
                             type="button"
-                            onClick={() => addNumbers([s.number])}
+                            onClick={() => addCharts([s.number])}
                             className="w-full text-left px-3 py-2.5 hover:bg-slate-50 dark:hover:bg-slate-700 flex items-baseline gap-2"
                           >
                             <span className="font-mono text-sm text-slate-800 dark:text-slate-100">{s.number}</span>
@@ -172,8 +183,13 @@ export default function ChartManager({ charts, chartsLoading, onChartsChange }) 
                   Add
                 </button>
               </div>
+              {notice && (
+                <p className="text-2xs text-amber-700 dark:text-amber-300 mt-1.5" role="alert">{notice}</p>
+              )}
               <p className="text-2xs text-slate-400 mt-1.5">
-                Tip: paste a whole list — e.g. <span className="font-mono">1534, 1535 1543</span>
+                Tip: paste a whole list — e.g.{" "}
+                <span className="font-mono">1534, 2182C, 5614_1, DE 50, Aus 143</span>. Enter{" "}
+                <span className="font-mono">5614</span> for every sheet of that Small Craft folio.
               </p>
             </div>
           )}

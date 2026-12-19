@@ -9,6 +9,7 @@ import ResultsSummary from "@/components/ResultsSummary";
 import ChartResult from "@/components/ChartResult";
 import SourceCard from "@/components/SourceCard";
 import Footer from "@/components/Footer";
+import { isComplete } from "@/lib/excerpt";
 
 const COOLDOWN_SECONDS = 30;
 
@@ -65,16 +66,19 @@ export default function Dashboard() {
       setActiveFolioId(folioId);
       setResult(null);
       try {
-        await fetch("/api/folio/active", {
+        const res = await fetch("/api/folio/active", {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ folioId }),
         });
+        if (!res.ok) throw new Error();
       } catch {
+        // The server still has the old vessel active; a check now would use it
+        setActiveFolioId(activeFolioId);
         setError("Failed to switch vessel");
       }
     },
-    []
+    [activeFolioId]
   );
 
   const saveFolio = useCallback(
@@ -87,14 +91,17 @@ export default function Dashboard() {
         )
       );
       try {
-        await fetch("/api/folio", {
+        const res = await fetch("/api/folio", {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ folioId: activeFolioId, charts: newCharts }),
         });
-      } catch {
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error);
+        setError(null);
+      } catch (err) {
         setFolios(prev);
-        setError("Failed to save charts");
+        setError(err.message || "Failed to save charts");
       }
     },
     [activeFolioId, folios]
@@ -126,11 +133,12 @@ export default function Dashboard() {
         prev.map((f) => (f.id === folioId ? { ...f, vesselName } : f))
       );
       try {
-        await fetch("/api/folio", {
+        const res = await fetch("/api/folio", {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ folioId, vesselName }),
         });
+        if (!res.ok) throw new Error();
       } catch {
         setError("Failed to rename vessel");
       }
@@ -273,6 +281,7 @@ export default function Dashboard() {
                       tpNotices={result.tpNotices[chart] || []}
                       tpInForce={result.tpInForce?.[chart] || []}
                       sectionIIUrl={result.sectionIIUrl}
+                      complete={isComplete(result)}
                     />
                   ))}
                 </div>

@@ -4,17 +4,16 @@ import prisma from "@/lib/db";
 import { validateCharts, DEFAULT_CHARTS } from "@/lib/charts";
 import { getChartName } from "@/lib/chartNames";
 import { COOLDOWN_SECONDS } from "@/lib/constants";
-import { identifyPDFs } from "@/lib/scraper";
-import {
-  findCorrections,
-  findTPNotices,
-  findTPInForce,
-  findPageForCorrection,
-} from "@/lib/parser";
-import { getWeekData } from "@/lib/weekData";
+import { identifyPDFs, attachBlocks } from "@/lib/scraper";
+import { matchFolio, findTPInForce, auditWarnings } from "@/lib/parser";
+import { getWeekData, getInForceList } from "@/lib/weekData";
+import { getActiveFolio } from "@/lib/folio";
 import { log, perf } from "@/lib/logger";
 
 export const maxDuration = 60;
+
+// Stop looking back for an in-force list after this long, to finish inside maxDuration
+const IN_FORCE_BUDGET_MS = 30000;
 
 export async function POST(request) {
   const checkedAt = new Date().toISOString();
@@ -48,39 +47,21 @@ export async function POST(request) {
     }
 
     // Parse optional year/week from request body (validated)
-    let requestedYear, requestedWeek;
+    let requested = {};
     try {
       const body = await request.json();
-      const y = parseInt(body?.year, 10);
-      const w = parseInt(body?.week, 10);
-      if (y >= 2023 && y <= 2100 && w >= 1 && w <= 53) {
-        requestedYear = y;
-        requestedWeek = w;
+      const year = parseInt(body?.year, 10);
+      const week = parseInt(body?.week, 10);
+      if (year >= 2023 && year <= 2100 && week >= 1 && week <= 53) {
+        requested = { year, week };
       }
     } catch {
       // No body or invalid JSON — check current week
     }
 
-    // 2. Read ACTIVE chart folio from DB
-    const currentUser = await prisma.user.findUnique({
-      where: { id: session.user.id },
-      select: { activeFolioId: true },
-    });
-
-    let folio = null;
-    if (currentUser?.activeFolioId) {
-      folio = await prisma.chartFolio.findFirst({
-        where: { id: currentUser.activeFolioId, userId: session.user.id },
-      });
-    }
-    if (!folio) {
-      folio = await prisma.chartFolio.findFirst({
-        where: { userId: session.user.id },
-        orderBy: { createdAt: "asc" },
-      });
-    }
+    // 2. Read the active chart folio
+    const folio = await getActiveFolio(session.user.id);
     const charts = validateCharts(folio?.charts || DEFAULT_CHARTS);
-
     if (charts.length === 0) {
       return NextResponse.json(
         { error: "No valid chart numbers in folio" },
@@ -88,138 +69,57 @@ export async function POST(request) {
       );
     }
 
-    // 3. Resolve the week's parsed PDF text (cached in WeekCache; see lib/weekData).
+    // 3. Resolve the week (cached in WeekCache; see lib/weekData)
     const startTime = Date.now();
-    const {
-      sniiText,
-      pageTexts,
-      sectionIAText,
-      hasInForce,
-      links,
-      weekInfo,
-      fromCache: cacheHit,
-      failures,
-    } = await getWeekData(
-      requestedYear && requestedWeek
-        ? { year: requestedYear, week: requestedWeek }
-        : {}
-    );
+    const data = await getWeekData(requested);
+    const { parsed, links, weekInfo, fromCache } = data;
+    const failures = [...data.failures];
 
-    // Identify PDFs from the (cached or fresh) link list for this user's charts.
-    const { weeklyNtm, sectionII, chartBlocks, allChartBlocks } = identifyPDFs(
-      links,
-      charts
-    );
+    // 4. Corrections and new T&P notices from Section II
+    const empty = () => Object.fromEntries(charts.map((c) => [c, []]));
+    const { corrections, tpNotices } = parsed
+      ? matchFolio(parsed, charts)
+      : { corrections: empty(), tpNotices: empty() };
 
-    let corrections = {};
-    let tpNotices = {};
-    let tpInForce = {};
-    for (const chart of charts) {
-      corrections[chart] = [];
-      tpNotices[chart] = [];
-      tpInForce[chart] = [];
-    }
+    // 5. Colour blocks
+    const { weeklyNtm, sectionII, chartBlocks, allChartBlocks } = identifyPDFs(links, charts);
+    attachBlocks(corrections, chartBlocks);
 
-    // 4. Chart corrections + new T&P notices from the Section II text (fast).
-    if (sniiText) {
-      const t0 = Date.now();
-      corrections = findCorrections(sniiText, charts);
-      tpNotices = findTPNotices(sniiText, charts);
-      if (pageTexts) {
-        for (const chart of charts) {
-          for (const corr of corrections[chart]) {
-            corr.pdfPage = findPageForCorrection(pageTexts, corr.nmNumber, chart);
-          }
-        }
-      }
-      perf("matchSectionII", Date.now() - t0);
-    }
-
-    // 5. T&P in force from Section IA text, with cross-week TpCache fallback.
+    // 6. T&P notices in force: this week's list, or the latest one before it
+    let tpInForce = empty();
     let tpInForceWeek = null;
-    if (hasInForce && sectionIAText) {
-      tpInForce = findTPInForce(sectionIAText, charts);
-      tpInForceWeek = { year: weekInfo.year, week: weekInfo.week };
-
-      // Keep the singleton TpCache pointing at the newest in-force list only.
-      const existing = await prisma.tpCache.findUnique({ where: { id: "singleton" } });
-      const isNewer =
-        !existing ||
-        weekInfo.year > existing.weekYear ||
-        (weekInfo.year === existing.weekYear && weekInfo.week >= existing.weekNumber);
-      if (isNewer) {
-        await prisma.tpCache.upsert({
-          where: { id: "singleton" },
-          update: { weekYear: weekInfo.year, weekNumber: weekInfo.week, sectionText: sectionIAText },
-          create: { id: "singleton", weekYear: weekInfo.year, weekNumber: weekInfo.week, sectionText: sectionIAText },
-        });
-      }
+    const inForce = await getInForceList(data, startTime + IN_FORCE_BUDGET_MS);
+    if (inForce) {
+      tpInForce = findTPInForce(inForce.sectionIAText, charts);
+      tpInForceWeek = { year: inForce.weekInfo.year, week: inForce.weekInfo.week };
     } else {
-      // No in-force list this week — fall back to the last cached one.
-      const cached = await prisma.tpCache.findUnique({ where: { id: "singleton" } });
-      if (cached) {
-        tpInForce = findTPInForce(cached.sectionText, charts);
-        tpInForceWeek = { year: cached.weekYear, week: cached.weekNumber };
-      } else {
-        log("warn", "No T&P In Force cache available yet");
-      }
+      failures.push("No T&P in-force list was found in this bulletin or the ones just before it");
     }
 
-    // 7. Chart block PDFs — attach URL to matching text correction, or add new entry
-    for (const block of chartBlocks) {
-      const chart = block.chartNum;
-      if (corrections[chart]) {
-        const nmMatch = block.filename.match(/NM(\d+)/i);
-        const nmNumber = nmMatch ? nmMatch[1] : "—";
-        const existing = corrections[chart].find(
-          (c) => c.nmNumber === nmNumber
-        );
-        if (existing) {
-          // Attach the chart block PDF URL to the existing text correction
-          existing.blockUrl = block.url;
-          existing.blockFilename = block.filename;
-        } else {
-          corrections[chart].push({
-            nmNumber,
-            excerpt: `Chart block correction: ${block.filename}`,
-            isPdfBlock: true,
-            blockUrl: block.url,
-            blockFilename: block.filename,
-          });
-        }
-      }
-    }
-
-    // 8. Build response
-    let totalCorrections = 0;
-    let totalTP = 0;
-    let totalTPInForce = 0;
-    for (const chart of charts) {
-      totalCorrections += corrections[chart].length;
-      totalTP += tpNotices[chart].length;
-      totalTPInForce += tpInForce[chart].length;
-    }
-
+    // 7. Build response
+    const count = (byChart) => charts.reduce((n, c) => n + byChart[c].length, 0);
     const durationMs = Date.now() - startTime;
     perf("totalCheck", durationMs);
-
-    const chartNames = {};
-    for (const chart of charts) chartNames[chart] = getChartName(chart);
 
     const result = {
       weekInfo,
       charts,
-      chartNames,
+      chartNames: Object.fromEntries(charts.map((c) => [c, getChartName(c)])),
       vesselName: folio?.vesselName || null,
       corrections,
       tpNotices,
       tpInForce,
-      totalCorrections,
-      totalTP,
-      totalTPInForce,
+      totalCorrections: count(corrections),
+      totalTP: count(tpNotices),
+      totalTPInForce: count(tpInForce),
       tpInForceWeek,
       failures: failures.length > 0 ? failures : undefined,
-      allBlockChartNums: allChartBlocks.map((b) => b.chartNum),
+      // False means a chart with no findings must not be read as "clear"
+      sectionIIComplete: !!parsed && auditWarnings(parsed.audit).length === 0,
+      noticesRead: parsed
+        ? { found: parsed.audit.found, expected: parsed.audit.expected }
+        : null,
+      allBlockChartNums: allChartBlocks.map((b) => b.chart),
       matchingBlocks: chartBlocks.map((b) => b.filename),
       pdfCount: links.length,
       weeklyNtmFile: weeklyNtm?.filename || null,
@@ -227,11 +127,11 @@ export async function POST(request) {
       sectionIIUrl: sectionII?.url || null,
       checkedAt,
       durationMs,
-      fromCache: cacheHit,
+      fromCache,
       sourceUrl: "https://msi.admiralty.co.uk/NoticesToMariners/Weekly",
     };
 
-    // 9. Save to DB
+    // 8. Save to DB
     await prisma.check.create({
       data: {
         userId: session.user.id,

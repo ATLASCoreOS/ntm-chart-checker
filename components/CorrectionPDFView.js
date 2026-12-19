@@ -33,117 +33,55 @@ async function loadPdf(proxyUrl) {
 // An NM notice (e.g. 764) may cover multiple charts — we crop to just the
 // "Chart {chartNumber}" section and its instructions.
 function findCropBounds(textItems, nmNumber, chartNumber, pageHeight) {
-  const nmStr = String(nmNumber).replace(/\*$/, "");
-  const chartStr = String(chartNumber);
-  // Escape underscores for regex and allow underscore or space in PDF text
-  const chartPattern = chartStr.replace(/_/g, "[_ ]");
+  const escapeRe = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const nm = escapeRe(String(nmNumber));
 
-  // Sort items top-to-bottom (highest PDF Y = top of page)
-  const sorted = [...textItems].sort((a, b) => b.transform[5] - a.transform[5]);
-
-  // Group items into lines by Y position (within 3 units = same line)
+  // Group items into lines, top of page (highest Y) first; within 3 units = same line
   const lines = [];
-  let currentLine = null;
-  for (const item of sorted) {
+  for (const item of [...textItems].sort((a, b) => b.transform[5] - a.transform[5])) {
     const y = item.transform[5];
-    if (!currentLine || Math.abs(currentLine.y - y) > 3) {
-      currentLine = { y, text: item.str, items: [item] };
-      lines.push(currentLine);
-    } else {
-      currentLine.text += " " + item.str;
-      currentLine.items.push(item);
-    }
+    const last = lines[lines.length - 1];
+    if (!last || Math.abs(last.y - y) > 3) lines.push({ y, text: item.str });
+    else last.text += " " + item.str;
+  }
+  for (const line of lines) line.text = line.text.replace(/\s+/g, " ").trim();
+
+  const isFooter = (t) => /^Wk ?\d{2}\/\d{2}/.test(t);
+  // "764* ENGLAND - ...", "121(T)/26 MYANMAR ..." — a number, then a name in capitals
+  const isNoticeHeader = (t) => /^\d{1,5}(?:\([TP]\)\/\d{2})?\*? \p{Lu}{3}/u.test(t);
+  const isThisNotice = (t) => new RegExp(`^${nm}\\*?(?: |$)`).test(t);
+  const isChartLine = (t) => /^Chart /.test(t) && /\d/.test(t);
+
+  let top = -1;
+  let lastOwn = -1;
+  if (chartNumber) {
+    const id = escapeRe(String(chartNumber)).replace(/ /g, " ?");
+    const own = new RegExp(`^Chart ${id}(?![\\w])`, "i");
+    lines.forEach((l, i) => {
+      if (!own.test(l.text)) return;
+      if (top === -1) top = i;
+      lastOwn = i;
+    });
+  }
+  // No heading for this chart on the page (single-chart T&P, a table of
+  // miscellaneous updates, or a continuation page): show the whole notice
+  const chartCrop = top !== -1;
+  if (!chartCrop) {
+    top = lines.findIndex((l) => isThisNotice(l.text));
+    if (top === -1) return null;
+    lastOwn = top;
   }
 
-  // Strategy 1: Find "Chart {chartNumber}" header line for chart-level crop.
-  // This is the primary approach for multi-chart NM notices.
-  let chartLineIdx = -1;
-  for (let i = 0; i < lines.length; i++) {
-    const text = lines[i].text.trim();
-    if (new RegExp(`^Chart\\s+${chartPattern}\\b`, "i").test(text)) {
-      chartLineIdx = i;
-      break;
-    }
-  }
-
-  if (chartLineIdx !== -1) {
-    // Found the chart header — crop from there to next boundary
-    const topPdfY = lines[chartLineIdx].y;
-
-    let bottomPdfY = 0;
-    for (let i = chartLineIdx + 1; i < lines.length; i++) {
-      const text = lines[i].text.trim();
-
-      // Next "Chart XXXX" line (different chart)
-      if (/^Chart\s+\S+/i.test(text)) {
-        const match = text.match(/^Chart\s+(\S+)/i);
-        // Normalize: replace spaces/underscores for comparison
-        const found = match ? match[1].replace(/[_ ]/g, "") : "";
-        const target = chartStr.replace(/[_ ]/g, "");
-        if (found !== target) {
-          bottomPdfY = lines[i].y;
-          break;
-        }
-      }
-
-      // Next NM notice header (different NM number)
-      const nextNmMatch = text.match(/^(\d{3,5})\*?\s/);
-      if (nextNmMatch && nextNmMatch[1] !== nmStr) {
-        bottomPdfY = lines[i].y;
-        break;
-      }
-
-      // Page footer markers
-      if (/^Wk\d{2}\/\d{2}/.test(text)) {
-        bottomPdfY = lines[i].y;
-        break;
-      }
-    }
-
-    const topPadding = 20;
-    const bottomPadding = 12;
-    return {
-      cropTopPdf: Math.min(topPdfY + topPadding, pageHeight),
-      cropBottomPdf: bottomPdfY > 0 ? bottomPdfY + bottomPadding : 0,
-    };
-  }
-
-  // Strategy 2: No explicit "Chart" header found — single-chart notice.
-  // Crop to the whole NM notice (NM header to next NM or page footer).
-  let nmLineIdx = -1;
-  for (let i = 0; i < lines.length; i++) {
-    const text = lines[i].text.trim();
-    if (
-      new RegExp(`^${nmStr}\\*?\\s`).test(text) ||
-      new RegExp(`^${nmStr}\\*?$`).test(text)
-    ) {
-      nmLineIdx = i;
-      break;
-    }
-  }
-
-  if (nmLineIdx === -1) return null;
-
-  const topPdfY = lines[nmLineIdx].y;
-  let bottomPdfY = 0;
-  for (let i = nmLineIdx + 1; i < lines.length; i++) {
-    const text = lines[i].text.trim();
-    const nextNmMatch = text.match(/^(\d{3,5})\*?\s/);
-    if (nextNmMatch && nextNmMatch[1] !== nmStr) {
-      bottomPdfY = lines[i].y;
-      break;
-    }
-    if (/^Wk\d{2}\/\d{2}/.test(text)) {
-      bottomPdfY = lines[i].y;
-      break;
-    }
-  }
-
-  const topPadding = 20;
-  const bottomPadding = 12;
+  const end = lines.findIndex(
+    (l, i) =>
+      i > lastOwn &&
+      (isFooter(l.text) ||
+        (chartCrop && isChartLine(l.text)) ||
+        (isNoticeHeader(l.text) && !isThisNotice(l.text)))
+  );
   return {
-    cropTopPdf: Math.min(topPdfY + topPadding, pageHeight),
-    cropBottomPdf: bottomPdfY > 0 ? bottomPdfY + bottomPadding : 0,
+    cropTopPdf: Math.min(lines[top].y + 14, pageHeight),
+    cropBottomPdf: end === -1 ? 0 : lines[end].y + 12,
   };
 }
 
@@ -191,7 +129,7 @@ export default function CorrectionPDFView({
         const textContent = await page.getTextContent();
         if (cancelled) return;
 
-        const bounds = chartNumber && nmNumber
+        const bounds = nmNumber
           ? findCropBounds(textContent.items, nmNumber, chartNumber, pageHeight)
           : null;
 

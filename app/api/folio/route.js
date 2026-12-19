@@ -133,6 +133,12 @@ export async function POST(request) {
 
   const trimmedName = (vesselName || "").trim().slice(0, 100) || "New Vessel";
   const validated = validateCharts(charts || []);
+  if (validated.length > MAX_CHARTS) {
+    return NextResponse.json(
+      { error: `Maximum ${MAX_CHARTS} charts allowed` },
+      { status: 400 }
+    );
+  }
 
   const folio = await prisma.chartFolio.create({
     data: {
